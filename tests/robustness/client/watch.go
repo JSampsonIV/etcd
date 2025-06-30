@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"testing"
 
 	"go.uber.org/zap"
 	"golang.org/x/sync/errgroup"
