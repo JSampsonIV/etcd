@@ -22,9 +22,6 @@ import (
 	"fmt"
 	"math"
 	"net/http"
-	"path"
-	"reflect"
-	"regexp"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -120,7 +117,6 @@ var (
 	monitorVersionInterval = rafthttp.ConnWriteTimeout - time.Second
 
 	recommendedMaxRequestBytesString = humanize.Bytes(uint64(recommendedMaxRequestBytes))
-	storeMemberAttributeRegexp       = regexp.MustCompile(path.Join(membership.StoreMembersPrefix, "[[:xdigit:]]{1,16}", "attributes"))
 )
 
 func init() {
@@ -1683,19 +1679,6 @@ func (s *EtcdServer) UpdateMember(ctx context.Context, memb membership.Member) (
 	return s.configure(ctx, cc)
 }
 
-func (s *EtcdServer) MemberList(ctx context.Context, r *pb.MemberListRequest) ([]*membership.Member, error) {
-	if r.Linearizable {
-		if err := s.LinearizableReadNotify(ctx); err != nil {
-			return nil, err
-		}
-	}
-
-	if err := s.requireAuthInfo(ctx); err != nil {
-		return nil, err
-	}
-	return s.cluster.Members(), nil
-}
-
 func (s *EtcdServer) setCommittedIndex(v uint64) {
 	s.committedIndex.Store(v)
 }
@@ -1961,7 +1944,6 @@ func (s *EtcdServer) apply(
 
 // applyEntryNormal applies an EntryNormal type raftpb request to the EtcdServer
 func (s *EtcdServer) applyEntryNormal(e *raftpb.Entry, shouldApplyV3 membership.ShouldApplyV3) {
-	var ar *apply.Result
 	if shouldApplyV3 {
 		defer func() {
 			// The txPostLockInsideApplyHook will not get called in some cases,
@@ -1986,36 +1968,7 @@ func (s *EtcdServer) applyEntryNormal(e *raftpb.Entry, shouldApplyV3 membership.
 		return
 	}
 
-	var raftReq pb.InternalRaftRequest
-	if !pbutil.MaybeUnmarshal(&raftReq, e.Data) { // backward compatible
-		var r pb.Request
-		rp := &r
-		pbutil.MustUnmarshal(rp, e.Data)
-		s.lg.Debug("applyEntryNormal", zap.Stringer("V2request", rp))
-		raftReq = v2ToV3Request(s.lg, (*RequestV2)(rp))
-	}
-	s.lg.Debug("applyEntryNormal", zap.Stringer("raftReq", &raftReq))
-
-	if raftReq.V2 != nil {
-		req := (*RequestV2)(raftReq.V2)
-		raftReq = v2ToV3Request(s.lg, req)
-	}
-
-	id := raftReq.ID
-	if id == 0 {
-		if raftReq.Header == nil {
-			s.lg.Panic("applyEntryNormal, could not find a header")
-		}
-		id = raftReq.Header.ID
-	}
-
-	needResult := s.w.IsRegistered(id)
-	if needResult || !noSideEffect(&raftReq) {
-		if !needResult && raftReq.Txn != nil {
-			removeNeedlessRangeReqs(raftReq.Txn)
-		}
-		ar = s.uberApply.Apply(&raftReq, shouldApplyV3)
-	}
+	ar, id := apply.Apply(s.lg, e, s.uberApply, s.w, shouldApplyV3)
 
 	// do not re-toApply applied entries.
 	if !shouldApplyV3 {
@@ -2048,28 +2001,6 @@ func (s *EtcdServer) applyEntryNormal(e *raftpb.Entry, shouldApplyV3 membership.
 		s.raftRequest(s.ctx, pb.InternalRaftRequest{Alarm: a})
 		s.w.Trigger(id, ar)
 	})
-}
-
-func noSideEffect(r *pb.InternalRaftRequest) bool {
-	return r.Range != nil || r.AuthUserGet != nil || r.AuthRoleGet != nil || r.AuthStatus != nil
-}
-
-func removeNeedlessRangeReqs(txn *pb.TxnRequest) {
-	f := func(ops []*pb.RequestOp) []*pb.RequestOp {
-		j := 0
-		for i := 0; i < len(ops); i++ {
-			if _, ok := ops[i].Request.(*pb.RequestOp_RequestRange); ok {
-				continue
-			}
-			ops[j] = ops[i]
-			j++
-		}
-
-		return ops[:j]
-	}
-
-	txn.Success = f(txn.Success)
-	txn.Failure = f(txn.Failure)
 }
 
 // applyConfChange applies a ConfChange to the server. It is only
@@ -2140,47 +2071,7 @@ func (s *EtcdServer) applyConfChange(cc raftpb.ConfChange, confState *raftpb.Con
 			s.r.transport.UpdatePeer(m.ID, m.PeerURLs)
 		}
 	}
-
-	verify.Verify(func() {
-		s.verifyV3StoreInSyncWithV2Store(shouldApplyV3)
-	})
-
 	return false, nil
-}
-
-func (s *EtcdServer) verifyV3StoreInSyncWithV2Store(shouldApplyV3 membership.ShouldApplyV3) {
-	// If shouldApplyV3 == false, then it means v2store hasn't caught up with v3store.
-	if !shouldApplyV3 {
-		return
-	}
-
-	// clean up the Attributes, and we only care about the RaftAttributes
-	cleanAttributesFunc := func(members map[types.ID]*membership.Member) map[types.ID]*membership.Member {
-		processedMembers := make(map[types.ID]*membership.Member)
-		for id, m := range members {
-			clonedMember := m.Clone()
-			clonedMember.Attributes = membership.Attributes{}
-			processedMembers[id] = clonedMember
-		}
-
-		return processedMembers
-	}
-
-	v2Members, _ := s.cluster.MembersFromStore()
-	v3Members, _ := s.cluster.MembersFromBackend()
-
-	processedV2Members := cleanAttributesFunc(v2Members)
-	processedV3Members := cleanAttributesFunc(v3Members)
-
-	if match := reflect.DeepEqual(processedV2Members, processedV3Members); !match {
-		v2Data, v2Err := json.Marshal(processedV2Members)
-		v3Data, v3Err := json.Marshal(processedV3Members)
-
-		if v2Err != nil || v3Err != nil {
-			panic("members in v2store doesn't match v3store")
-		}
-		panic(fmt.Sprintf("members in v2store doesn't match v3store, v2store: %s, v3store: %s", string(v2Data), string(v3Data)))
-	}
 }
 
 // TODO: non-blocking snapshot
