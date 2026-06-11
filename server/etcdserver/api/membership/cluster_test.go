@@ -24,6 +24,7 @@ import (
 
 	"github.com/coreos/go-semver/semver"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	betesting "go.etcd.io/etcd/server/v3/mvcc/backend/testing"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest"
@@ -277,6 +278,179 @@ func TestClusterValidateAndAssignIDs(t *testing.T) {
 		if !reflect.DeepEqual(lcl.MemberIDs(), tt.wids) {
 			t.Errorf("#%d: ids = %v, want %v", i, lcl.MemberIDs(), tt.wids)
 		}
+	}
+}
+
+// TestSyncLearnerPromotionIfNeeded verified that etcd can automatically
+// correct member's IsLearner attribute in v3store based on v2store when
+// applying a snapshot.
+// See https://github.com/etcd-io/etcd/issues/20793
+func TestSyncLearnerPromotionIfNeeded(t *testing.T) {
+	members := []*Member{
+		{
+			ID:             types.ID(1),
+			RaftAttributes: RaftAttributes{PeerURLs: []string{"http://10.200.6.180:2380"}},
+			Attributes:     Attributes{Name: "foo", ClientURLs: []string{"http://10.200.6.180:2379"}},
+		},
+		{
+			ID:             types.ID(2),
+			RaftAttributes: RaftAttributes{PeerURLs: []string{"http://10.200.6.181:2380"}},
+			Attributes:     Attributes{Name: "foo", ClientURLs: []string{"http://10.200.6.181:2379"}},
+		},
+		{
+			ID:             types.ID(3),
+			RaftAttributes: RaftAttributes{PeerURLs: []string{"http://10.200.6.182:2380"}},
+			Attributes:     Attributes{Name: "foo", ClientURLs: []string{"http://10.200.6.182:2379"}},
+		},
+	}
+
+	genMember := func(m *Member, isLearner bool, attr *Attributes) *Member {
+		newMember := m.Clone()
+		newMember.IsLearner = isLearner
+		if attr != nil {
+			newMember.Attributes = *attr
+		}
+		return newMember
+	}
+
+	testCases := []struct {
+		name                  string
+		v2Members             []*Member
+		v3Members             []*Member
+		expectedSyncedMembers map[types.ID]*Member
+	}{
+		{
+			name: "no learners in both v2store and v3store",
+			v2Members: []*Member{
+				genMember(members[0], false, nil),
+				genMember(members[1], false, nil),
+				genMember(members[2], false, nil),
+			},
+			v3Members: []*Member{
+				genMember(members[0], false, &Attributes{Name: "foo1", ClientURLs: []string{"http://10.200.6.190:2380"}}),
+				genMember(members[1], false, &Attributes{Name: "foo2", ClientURLs: []string{"http://10.200.6.191:2380"}}),
+				genMember(members[2], false, &Attributes{Name: "foo3", ClientURLs: []string{"http://10.200.6.192:2380"}}),
+			},
+			expectedSyncedMembers: map[types.ID]*Member{
+				members[0].ID: genMember(members[0], false, &Attributes{Name: "foo1", ClientURLs: []string{"http://10.200.6.190:2380"}}),
+				members[1].ID: genMember(members[1], false, &Attributes{Name: "foo2", ClientURLs: []string{"http://10.200.6.191:2380"}}),
+				members[2].ID: genMember(members[2], false, &Attributes{Name: "foo3", ClientURLs: []string{"http://10.200.6.192:2380"}}),
+			},
+		},
+		{
+			name: "all learners in both v2store and v3store",
+			v2Members: []*Member{
+				genMember(members[0], true, nil),
+				genMember(members[1], true, nil),
+				genMember(members[2], true, nil),
+			},
+			v3Members: []*Member{
+				genMember(members[0], true, &Attributes{Name: "foo1", ClientURLs: []string{"http://10.200.6.190:2380"}}),
+				genMember(members[1], true, &Attributes{Name: "foo2", ClientURLs: []string{"http://10.200.6.191:2380"}}),
+				genMember(members[2], true, &Attributes{Name: "foo3", ClientURLs: []string{"http://10.200.6.192:2380"}}),
+			},
+			expectedSyncedMembers: map[types.ID]*Member{
+				members[0].ID: genMember(members[0], true, &Attributes{Name: "foo1", ClientURLs: []string{"http://10.200.6.190:2380"}}),
+				members[1].ID: genMember(members[1], true, &Attributes{Name: "foo2", ClientURLs: []string{"http://10.200.6.191:2380"}}),
+				members[2].ID: genMember(members[2], true, &Attributes{Name: "foo3", ClientURLs: []string{"http://10.200.6.192:2380"}}),
+			},
+		},
+		{
+			name: "no learners in v2store, all learners in v3store",
+			v2Members: []*Member{
+				genMember(members[0], false, nil),
+				genMember(members[1], false, nil),
+				genMember(members[2], false, nil),
+			},
+			v3Members: []*Member{
+				genMember(members[0], true, &Attributes{Name: "foo1", ClientURLs: []string{"http://10.200.6.170:2380"}}),
+				genMember(members[1], true, &Attributes{Name: "foo2", ClientURLs: []string{"http://10.200.6.171:2380"}}),
+				genMember(members[2], true, &Attributes{Name: "foo3", ClientURLs: []string{"http://10.200.6.172:2380"}}),
+			},
+			expectedSyncedMembers: map[types.ID]*Member{
+				members[0].ID: genMember(members[0], false, &Attributes{Name: "foo1", ClientURLs: []string{"http://10.200.6.170:2380"}}),
+				members[1].ID: genMember(members[1], false, &Attributes{Name: "foo2", ClientURLs: []string{"http://10.200.6.171:2380"}}),
+				members[2].ID: genMember(members[2], false, &Attributes{Name: "foo3", ClientURLs: []string{"http://10.200.6.172:2380"}}),
+			},
+		},
+		{
+			name: "all learners in v2store, no learners in v3store",
+			v2Members: []*Member{
+				genMember(members[0], true, nil),
+				genMember(members[1], true, nil),
+				genMember(members[2], true, nil),
+			},
+			v3Members: []*Member{
+				genMember(members[0], false, &Attributes{Name: "foo1", ClientURLs: []string{"http://10.200.6.190:2380"}}),
+				genMember(members[1], false, &Attributes{Name: "foo2", ClientURLs: []string{"http://10.200.6.191:2380"}}),
+				genMember(members[2], false, &Attributes{Name: "foo3", ClientURLs: []string{"http://10.200.6.192:2380"}}),
+			},
+			expectedSyncedMembers: map[types.ID]*Member{
+				members[0].ID: genMember(members[0], false, &Attributes{Name: "foo1", ClientURLs: []string{"http://10.200.6.190:2380"}}),
+				members[1].ID: genMember(members[1], false, &Attributes{Name: "foo2", ClientURLs: []string{"http://10.200.6.191:2380"}}),
+				members[2].ID: genMember(members[2], false, &Attributes{Name: "foo3", ClientURLs: []string{"http://10.200.6.192:2380"}}),
+			},
+		},
+		{
+			name: "same learners in v2store and v3store",
+			v2Members: []*Member{
+				genMember(members[0], false, nil),
+				genMember(members[1], true, nil),
+				genMember(members[2], true, nil),
+			},
+			v3Members: []*Member{
+				genMember(members[0], false, &Attributes{Name: "foo1", ClientURLs: []string{"http://10.200.6.160:2380"}}),
+				genMember(members[1], true, &Attributes{Name: "foo2", ClientURLs: []string{"http://10.200.6.161:2380"}}),
+				genMember(members[2], true, &Attributes{Name: "foo3", ClientURLs: []string{"http://10.200.6.162:2380"}}),
+			},
+			expectedSyncedMembers: map[types.ID]*Member{
+				members[0].ID: genMember(members[0], false, &Attributes{Name: "foo1", ClientURLs: []string{"http://10.200.6.160:2380"}}),
+				members[1].ID: genMember(members[1], true, &Attributes{Name: "foo2", ClientURLs: []string{"http://10.200.6.161:2380"}}),
+				members[2].ID: genMember(members[2], true, &Attributes{Name: "foo3", ClientURLs: []string{"http://10.200.6.162:2380"}}),
+			},
+		},
+		{
+			name: "different learners in v2store and v3store",
+			v2Members: []*Member{
+				genMember(members[0], true, nil),
+				genMember(members[1], true, nil),
+				genMember(members[2], false, nil),
+			},
+			v3Members: []*Member{
+				genMember(members[0], false, &Attributes{Name: "foo1", ClientURLs: []string{"http://10.200.6.160:2380"}}),
+				genMember(members[1], true, &Attributes{Name: "foo2", ClientURLs: []string{"http://10.200.6.161:2380"}}),
+				genMember(members[2], true, &Attributes{Name: "foo3", ClientURLs: []string{"http://10.200.6.162:2380"}}),
+			},
+			expectedSyncedMembers: map[types.ID]*Member{
+				members[0].ID: genMember(members[0], false, &Attributes{Name: "foo1", ClientURLs: []string{"http://10.200.6.160:2380"}}),
+				members[1].ID: genMember(members[1], true, &Attributes{Name: "foo2", ClientURLs: []string{"http://10.200.6.161:2380"}}),
+				members[2].ID: genMember(members[2], false, &Attributes{Name: "foo3", ClientURLs: []string{"http://10.200.6.162:2380"}}),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			lg := zaptest.NewLogger(t)
+
+			st := v2store.New()
+			for _, m := range tc.v2Members {
+				mustSaveMemberToStore(lg, st, m)
+			}
+
+			be, _ := betesting.NewDefaultTmpBackend(t)
+			mustCreateBackendBuckets(be)
+			defer be.Close()
+
+			for _, m := range tc.v3Members {
+				require.NoError(t, unsafeSaveMemberToBackend(lg, be, m))
+			}
+
+			require.NoError(t, SyncLearnerPromotionIfNeeded(lg, be, st))
+
+			syncedMembers, _ := membersFromBackend(lg, be)
+			require.Equal(t, tc.expectedSyncedMembers, syncedMembers)
+		})
 	}
 }
 
@@ -1239,6 +1413,75 @@ func TestRemoveMemberSyncsBackendAndStoreV2(t *testing.T) {
 				beMembers, _ := mustReadMembersFromBackend(lg, be)
 				assert.Equal(t, map[types.ID]*Member{}, beMembers)
 			}
+		})
+	}
+}
+
+func TestUpdateRaftAttributes(t *testing.T) {
+	clientURLs := []string{"http://127.0.0.1:2379"}
+	oldPeerURLs := []string{"http://127.0.0.1:2380"}
+	newPeerURLs := []string{"http://127.0.0.1:2382"}
+	testCases := []struct {
+		name           string
+		members        []*Member
+		updateMemberID types.ID
+		wantMembers    map[types.ID]*Member
+	}{
+		{
+			name: "update an existing voting member",
+			members: []*Member{
+				newTestMember(1, oldPeerURLs, "1", clientURLs),
+				newTestMember(2, oldPeerURLs, "2", clientURLs),
+			},
+			updateMemberID: 2,
+			wantMembers: map[types.ID]*Member{
+				1: newTestMember(1, oldPeerURLs, "1", clientURLs),
+				2: newTestMember(2, newPeerURLs, "2", clientURLs),
+			},
+		},
+		{
+			name: "update an existing learner member",
+			members: []*Member{
+				newTestMember(1, oldPeerURLs, "1", clientURLs),
+				newTestMemberAsLearner(2, oldPeerURLs, "2", clientURLs),
+			},
+			updateMemberID: 2,
+			wantMembers: map[types.ID]*Member{
+				1: newTestMember(1, oldPeerURLs, "1", clientURLs),
+				2: newTestMemberAsLearner(2, newPeerURLs, "2", clientURLs),
+			},
+		},
+		{
+			name: "update a non-exist member",
+			members: []*Member{
+				newTestMember(1, oldPeerURLs, "1", clientURLs),
+				newTestMember(2, oldPeerURLs, "2", clientURLs),
+			},
+			updateMemberID: 3,
+			wantMembers: map[types.ID]*Member{
+				1: newTestMember(1, oldPeerURLs, "1", clientURLs),
+				2: newTestMember(2, oldPeerURLs, "2", clientURLs),
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			lg := zaptest.NewLogger(t)
+			c := newTestCluster(t, tc.members)
+			be, _ := betesting.NewDefaultTmpBackend(t)
+			defer betesting.Close(t, be)
+			c.SetBackend(be)
+			for _, m := range tc.members {
+				unsafeSaveMemberToBackend(lg, be, m)
+			}
+			be.ForceCommit()
+
+			c.UpdateRaftAttributes(tc.updateMemberID, RaftAttributes{PeerURLs: newPeerURLs}, true)
+
+			mst, _ := mustReadMembersFromBackend(lg, c.be)
+			require.Equal(t, tc.wantMembers, mst, tc.name)
+			require.Equal(t, tc.wantMembers, c.members)
 		})
 	}
 }

@@ -193,6 +193,8 @@ type EtcdProcessClusterConfig struct {
 	CompactionBatchLimit       int
 
 	ExperimentalStopGRPCServiceOnDefrag bool
+
+	EnableDedicatedWALDir bool
 }
 
 // NewEtcdProcessCluster launches a new cluster from etcd processes, returning
@@ -387,6 +389,12 @@ func (cfg *EtcdProcessClusterConfig) EtcdServerProcessConfig(tb testing.TB, i in
 		envVars["GOFAIL_HTTP"] = fmt.Sprintf("127.0.0.1:%d", gofailPort)
 	}
 
+	dedicatedWALDirPath := ""
+	if cfg.EnableDedicatedWALDir {
+		dedicatedWALDirPath = tb.TempDir()
+		args = append(args, "--wal-dir", dedicatedWALDirPath)
+	}
+
 	var execPath string
 	switch cfg.Version {
 	case CurrentVersion:
@@ -427,6 +435,7 @@ func (cfg *EtcdProcessClusterConfig) EtcdServerProcessConfig(tb testing.TB, i in
 		TlsArgs:             cfg.TlsArgs(),
 		DataDirPath:         dataDirPath,
 		KeepDataDir:         cfg.KeepDataDir,
+		DedicatedWALDirPath: dedicatedWALDirPath,
 		Name:                name,
 		Purl:                peerAdvertiseUrl,
 		Acurl:               curl,
@@ -575,6 +584,38 @@ func (epc *EtcdProcessCluster) rollingStart(f func(ep EtcdProcess) error) error 
 	for range epc.Procs {
 		if err := <-readyC; err != nil {
 			epc.Close()
+			return err
+		}
+	}
+	return nil
+}
+
+func (epc *EtcdProcessCluster) Kill() (err error) {
+	for _, p := range epc.Procs {
+		if p == nil {
+			continue
+		}
+		if curErr := p.Kill(); curErr != nil {
+			if err != nil {
+				err = fmt.Errorf("%w; %w", err, curErr)
+			} else {
+				err = curErr
+			}
+		}
+	}
+	return err
+}
+
+func (epc *EtcdProcessCluster) Wait(ctx context.Context) error {
+	closedC := make(chan error, len(epc.Procs))
+	for i := range epc.Procs {
+		go func(n int) {
+			epc.Procs[n].Wait(ctx)
+			closedC <- epc.Procs[n].Wait(ctx)
+		}(i)
+	}
+	for range epc.Procs {
+		if err := <-closedC; err != nil {
 			return err
 		}
 	}

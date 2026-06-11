@@ -174,6 +174,24 @@ func (ctl *Etcdctl) MemberRemove(id uint64) (*clientv3.MemberRemoveResponse, err
 	return &resp, err
 }
 
+func (ctl *Etcdctl) MemberPromote(id uint64) (*clientv3.MemberPromoteResponse, error) {
+	if ctl.v2 {
+		panic("Unsupported method for v2")
+	}
+	var resp clientv3.MemberPromoteResponse
+	err := ctl.spawnJsonCmd(&resp, "member", "promote", fmt.Sprintf("%x", id))
+	return &resp, err
+}
+
+func (ctl *Etcdctl) MemberPromoteWithAuth(id uint64, username, password string) (*clientv3.MemberPromoteResponse, error) {
+	if ctl.v2 {
+		panic("Unsupported method for v2")
+	}
+	var resp clientv3.MemberPromoteResponse
+	err := ctl.spawnJsonCmd(&resp, "member", "promote", fmt.Sprintf("%x", id), "--user", fmt.Sprintf("%s:%s", username, password))
+	return &resp, err
+}
+
 func (ctl *Etcdctl) Compact(rev int64) (*clientv3.CompactResponse, error) {
 	if ctl.v2 {
 		panic("Unsupported method for v2")
@@ -205,6 +223,14 @@ func (ctl *Etcdctl) Status() ([]*clientv3.StatusResponse, error) {
 		resp[i] = e.Status
 	}
 	return resp, err
+}
+
+func (ctl *Etcdctl) GenerateCmdArgs(baseArgs ...string) []string {
+	return ctl.cmdArgs(baseArgs...)
+}
+
+func (ctl *Etcdctl) Envs() map[string]string {
+	return ctl.env()
 }
 
 func (ctl *Etcdctl) spawnJsonCmd(output interface{}, args ...string) error {
